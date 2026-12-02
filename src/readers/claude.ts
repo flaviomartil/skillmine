@@ -35,38 +35,47 @@ export function stripInjected(text: string): string {
 
 export class ClaudeReader implements Reader {
   readonly client = 'claude' as const
-  constructor(private root: string) {}
+  private roots: string[]
+  constructor(roots: string | string[]) {
+    this.roots = Array.isArray(roots) ? roots : [roots]
+  }
 
   async discover(opts: DiscoverOptions): Promise<SessionRef[]> {
-    const out: SessionRef[] = []
-    let dirs: string[]
-    try {
-      dirs = await readdir(this.root)
-    } catch {
-      return out
-    }
-    for (const d of dirs) {
-      const dir = join(this.root, d)
-      let files: string[]
+    const byId = new Map<string, SessionRef>()
+    for (const root of this.roots) {
+      let dirs: string[]
       try {
-        files = await readdir(dir)
+        dirs = await readdir(root)
       } catch {
         continue
       }
-      for (const f of files) {
-        if (!f.endsWith('.jsonl')) continue
-        const path = join(dir, f)
-        let st
+      for (const d of dirs) {
+        const dir = join(root, d)
+        let files: string[]
         try {
-          st = await stat(path)
+          files = await readdir(dir)
         } catch {
           continue
         }
-        if (!st.isFile() || st.mtimeMs < opts.since) continue
-        out.push({ client: 'claude', id: basename(f, '.jsonl'), path, project: '', mtime: st.mtimeMs })
+        for (const f of files) {
+          if (!f.endsWith('.jsonl')) continue
+          const path = join(dir, f)
+          let st
+          try {
+            st = await stat(path)
+          } catch {
+            continue
+          }
+          if (!st.isFile() || st.mtimeMs < opts.since) continue
+          const id = basename(f, '.jsonl')
+          const prev = byId.get(id)
+          if (!prev || st.mtimeMs > prev.mtime) {
+            byId.set(id, { client: 'claude', id, path, project: '', mtime: st.mtimeMs })
+          }
+        }
       }
     }
-    return out
+    return [...byId.values()]
   }
 
   async read(ref: SessionRef): Promise<Turn[]> {

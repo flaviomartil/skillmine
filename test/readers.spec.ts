@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
-import { createReaders, type ReaderPaths } from '../src/readers/index.ts'
+import { createReaders, defaultPaths, type ReaderPaths } from '../src/readers/index.ts'
 import { kimiDirFor, kimiToolFailed } from '../src/readers/kimi.ts'
 import { looksInjected, toolFailed } from '../src/readers/codex.ts'
 import { stripInjected } from '../src/readers/claude.ts'
@@ -124,6 +124,21 @@ describe('claude reader', () => {
   test('discovers only recent top-level sessions', async () => {
     const refs = await createReaders(paths).claude.discover({ since: NOW - 86_400_000 })
     expect(refs.map((r) => r.id)).toEqual(['sess1'])
+  })
+  test('discovers extra ai-harness account claude roots and keeps newest session on collision', async () => {
+    const extraRoot = join(home, '.local', 'share', 'ai-harness', 'accounts', 'claude', 'pessoal', 'projects')
+    const extraProj = join(extraRoot, '-home-u-other')
+    await mkdir(extraProj, { recursive: true })
+    await writeFile(join(extraProj, 'sess2.jsonl'), jsonl([{ type: 'user', uuid: 'u1', sessionId: 'sess2', cwd: '/home/u/other', timestamp: RECENT.toISOString(), message: { role: 'user', content: 'Extra account task' } }]))
+    const newerSess1 = join(extraProj, 'sess1.jsonl')
+    const newerTime = new Date(Date.now() + 60_000)
+    await writeFile(newerSess1, jsonl([{ type: 'user', uuid: 'u1', sessionId: 'sess1', cwd: '/home/u/proj', timestamp: newerTime.toISOString(), message: { role: 'user', content: 'Newer copy' } }]))
+    await utimes(newerSess1, newerTime, newerTime)
+    const resolved = defaultPaths(home)
+    expect(resolved.claudeExtra).toEqual([extraRoot])
+    const refs = await createReaders(resolved).claude.discover({ since: NOW - 86_400_000 })
+    expect(refs.map((r) => r.id).sort()).toEqual(['sess1', 'sess2'])
+    expect(refs.find((r) => r.id === 'sess1')?.path).toBe(newerSess1)
   })
   test('reads turns, strips injected text, marks failed tools and sidechains', async () => {
     const r = createReaders(paths).claude

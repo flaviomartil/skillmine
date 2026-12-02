@@ -620,15 +620,18 @@ async function readInput(spec: string): Promise<string> {
 async function doctor(): Promise<number> {
   const paths = defaultPaths()
   const rows: [string, string, boolean][] = []
-  for (const [k, p] of Object.entries(paths)) {
-    let ok = false
-    try {
-      await stat(p)
-      ok = true
-    } catch {
-      ok = false
+  for (const [k, raw] of Object.entries(paths)) {
+    const targets = Array.isArray(raw) ? raw : [raw]
+    for (const p of targets) {
+      let ok = false
+      try {
+        await stat(p)
+        ok = true
+      } catch {
+        ok = false
+      }
+      rows.push([k, p, ok])
     }
-    rows.push([k, p, ok])
   }
   for (const [k, p, ok] of rows) console.log(`${ok ? 'ok     ' : 'missing'} ${k.padEnd(12)} ${p}`)
   const ollama = new OllamaEmbedder()
