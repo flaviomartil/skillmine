@@ -1,7 +1,7 @@
 import { mkdirSync, existsSync, readdirSync } from 'node:fs'
 import { appendFile, readFile, writeFile, stat, rm, open } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, basename, dirname, isAbsolute, resolve } from 'node:path'
+import { join, basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { Edit } from '../plan/types.ts'
 
@@ -63,6 +63,7 @@ export class Store {
   }
 
   async getBlob(sha: string): Promise<string | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(sha)) return undefined
     try {
       return await readFile(join(this.blobsDir, sha), 'utf8')
     } catch {
@@ -118,6 +119,9 @@ export class Store {
   }
 
   async backup(dir: string, run: string, keep = 2): Promise<string | undefined> {
+    if (!/^[A-Za-z0-9._-]+$/.test(run) || run.includes('..') || run.startsWith('.')) {
+      throw new Error(`invalid backup run id "${run.slice(0, 40)}"`)
+    }
     try {
       if (!(await stat(dir)).isDirectory()) return undefined
     } catch {
@@ -125,6 +129,10 @@ export class Store {
     }
     const label = slugPath(dir)
     const out = join(this.backupsDir, `${label}.${run}.tar.gz`)
+    const rel = relative(resolve(this.backupsDir), resolve(out))
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error('backup target escapes backups directory')
+    }
     const marker = `${out}.ok`
     if (existsSync(out) && existsSync(marker)) return out
     for (const leftover of [out, marker]) await rm(leftover, { force: true })

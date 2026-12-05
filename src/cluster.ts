@@ -3,6 +3,7 @@ import type { Embedder } from './embed/types.ts'
 import { cosine } from './embed/math.ts'
 import { windowScore } from './windows.ts'
 import { cut } from './util/jsonl.ts'
+import { redactSecrets } from './util/redact.ts'
 import type { CatalogMatch } from './catalog.ts'
 
 export type Cluster = {
@@ -20,7 +21,7 @@ export function lessonText(w: Window, max = 1500): string {
   const parts: string[] = []
   for (const t of w.turns) {
     if (!t.text) continue
-    parts.push(`${t.role}: ${cut(t.text, 500)}`)
+    parts.push(`${t.role}: ${cut(redactSecrets(t.text), 500)}`)
   }
   const joined = parts.join('\n')
   return joined.length > max ? joined.slice(0, max) : joined
@@ -68,12 +69,12 @@ export function classifyDigest(c: Cluster, max = 3000): string {
   const recovered: string[] = []
   const failedNames = new Set<string>()
   for (const t of c.rep.turns) {
-    if (t.text) lines.push(`${t.role}: ${cut(t.text, 700)}`)
+    if (t.text) lines.push(`${t.role}: ${cut(redactSecrets(t.text), 700)}`)
     for (const tool of t.tools) {
       if (tool.failed) {
         failedNames.add(tool.name)
-        if (failures.length < 3) failures.push(`${tool.name}(${tool.arg})`)
-      } else if (failedNames.has(tool.name) && recovered.length < 3) recovered.push(`${tool.name}(${tool.arg})`)
+        if (failures.length < 3) failures.push(`${tool.name}(${redactSecrets(tool.arg)})`)
+      } else if (failedNames.has(tool.name) && recovered.length < 3) recovered.push(`${tool.name}(${redactSecrets(tool.arg)})`)
     }
   }
   if (failures.length) lines.push(`[tools that failed: ${failures.join(', ')}${recovered.length ? `; later succeeded: ${recovered.join(', ')}` : ''}]`)

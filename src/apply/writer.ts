@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile, rename, symlink, lstat, readlink, rm, rmdir, unlink, realpath, stat, chmod, link } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
-import { dirname, join, relative, resolve, basename } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, basename, sep } from 'node:path'
 import type { Edit, CreateEdit, UpdateEdit, AddReferenceEdit, ArchiveEdit, Scope } from '../plan/types.ts'
 import { parseFrontmatter, parseSources, discoverSkills, type Skill } from '../catalog.ts'
 import { Store, sha256, type LedgerEntry } from './store.ts'
-import { validateEdit, lintRendered, NAME_RE, safeSources, safeReason, cleanLabel } from './validate.ts'
+import { validateEdit, lintRendered, NAME_RE, REFERENCE_FILE_RE, safeSources, safeReason, cleanLabel } from './validate.ts'
 import { defaultLayout, rootFor, fanoutFor, type Layout } from './paths.ts'
 import { readUsageStrict, updateUsage, recordReject } from '../curate/usage.ts'
 
@@ -235,10 +235,42 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+async function assertWritableSkill(skill: Skill, project: string, action: string): Promise<void> {
+  const pathSt = await lstat(skill.path)
+  if (pathSt.isSymbolicLink() || !pathSt.isFile()) {
+    throw new RefusedError(`"${skill.path}" is a symlink or not a regular file; refusing to ${action}`)
+  }
+  const realSt = await lstat(skill.realpath)
+  if (realSt.isSymbolicLink() || !realSt.isFile()) {
+    throw new RefusedError(`"${skill.realpath}" is a symlink or not a regular file; refusing to ${action}`)
+  }
+  if (skill.scope === 'local' && project) {
+    const realProject = await realpath(project).catch(() => resolve(project))
+    const realSkill = await realpath(skill.realpath)
+    if (!isWithin(realProject, realSkill)) {
+      throw new RefusedError(`"${skill.path}" escapes project directory; refusing to ${action}`)
+    }
+  }
+}
+
 async function doCreate(edit: CreateEdit, base: Base, ctx: ApplyContext, layout: Layout, now: () => number): Promise<LedgerEntry> {
+  if (!NAME_RE.test(edit.name)) throw new RefusedError(`invalid skill name "${cleanLabel(edit.name)}"`)
   const root = rootFor(layout, edit.scope, ctx.project)
   const dir = join(root, edit.name)
   const path = join(dir, 'SKILL.md')
+  try {
+    const dirSt = await lstat(dir)
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new RefusedError(`"${dir}" is a symlink or not a directory; refusing to write`)
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
   if (await exists(path)) throw new RefusedError(`"${path}" already exists on disk; refusing to overwrite`)
   const date = new Date(now()).toISOString().slice(0, 10)
   const text = renderSkill(
@@ -251,7 +283,13 @@ async function doCreate(edit: CreateEdit, base: Base, ctx: ApplyContext, layout:
   const links: string[] = []
   let claimed = false
   try {
+    await mkdir(root, { recursive: true })
     await mkdir(dir, { recursive: true })
+    const realRoot = await realpath(root)
+    const realDir = await realpath(dir)
+    if (!isWithin(realRoot, realDir)) {
+      throw new RefusedError(`"${dir}" escapes skills root; refusing to write`)
+    }
     await claimFile(path, text)
     claimed = true
     await fanout(dir, fanoutFor(layout, edit.scope, ctx.project), edit.name, links)
@@ -269,6 +307,7 @@ async function doCreate(edit: CreateEdit, base: Base, ctx: ApplyContext, layout:
 }
 
 async function doUpdate(edit: UpdateEdit, skill: Skill, base: Base, ctx: ApplyContext, now: () => number): Promise<LedgerEntry> {
+  await assertWritableSkill(skill, ctx.project, 'update')
   const path = skill.realpath
   const current = await readFile(path, 'utf8')
   const currentSha = sha256(current)
@@ -291,11 +330,28 @@ async function doUpdate(edit: UpdateEdit, skill: Skill, base: Base, ctx: ApplyCo
 }
 
 async function doAddReference(edit: AddReferenceEdit, skill: Skill, base: Base, ctx: ApplyContext): Promise<LedgerEntry> {
-  const dir = join(dirname(skill.realpath), 'references')
+  if (!REFERENCE_FILE_RE.test(edit.file)) throw new RefusedError(`invalid reference file name "${cleanLabel(edit.file)}"`)
+  await assertWritableSkill(skill, ctx.project, 'add reference')
+  const skillDir = dirname(skill.realpath)
+  const dir = join(skillDir, 'references')
   const path = join(dir, edit.file)
-  const dirExisted = await exists(dir)
+  let dirExisted = false
+  try {
+    const st = await lstat(dir)
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new RefusedError('references path is a symlink or not a directory; refusing to write')
+    }
+    dirExisted = true
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
   await mkdir(dir, { recursive: true })
   try {
+    const realSkillDir = await realpath(skillDir)
+    const realRefDir = await realpath(dir)
+    if (!isWithin(realSkillDir, realRefDir) || !isWithin(realRefDir, resolve(realRefDir, edit.file))) {
+      throw new RefusedError('references directory escapes skill folder; refusing to write')
+    }
     return await writeReference(edit, skill, base, ctx, path)
   } catch (e) {
     if (!dirExisted) await rmdir(dir).catch(() => undefined)
@@ -306,12 +362,22 @@ async function doAddReference(edit: AddReferenceEdit, skill: Skill, base: Base, 
 async function writeReference(edit: AddReferenceEdit, skill: Skill, base: Base, ctx: ApplyContext, path: string): Promise<LedgerEntry> {
   let before: string | null = null
   let currentText: string | null = null
+  let pathExists = false
   try {
-    currentText = await readFile(path, 'utf8')
+    const st = await lstat(path)
+    if (st.isSymbolicLink()) {
+      throw new RefusedError('reference file is a symlink; refusing to overwrite')
+    }
+    if (!st.isFile() && !st.isDirectory()) {
+      throw new Error('reference path is not a regular file')
+    }
+    pathExists = true
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
-  if (currentText !== null) before = await ctx.store.putBlob(currentText)
+  if (pathExists) {
+    currentText = await readFile(path, 'utf8')
+  }
   const header = `<!-- added by skillmine; sources: ${edit.sources.slice(0, 5).join(', ')} -->\n\n`
   const text = header + edit.content.trim() + '\n'
   if (currentText !== null) {
@@ -320,6 +386,7 @@ async function writeReference(edit: AddReferenceEdit, skill: Skill, base: Base, 
       const wrote = (await ctx.store.entries()).some((e) => e.status === 'applied' && e.path === path && e.after === currentSha)
       if (!wrote) throw new RefusedError('reference file exists and was not written by skillmine')
     }
+    before = await ctx.store.putBlob(currentText)
   }
   const after = await ctx.store.putBlob(text)
   await atomicWrite(path, text)
@@ -376,9 +443,9 @@ export async function atomicWrite(path: string, text: string): Promise<void> {
 }
 
 async function claimFile(path: string, text: string): Promise<void> {
-  const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    await writeFile(tmp, text, { mode: 0o644 })
+    await writeFile(tmp, text, { mode: 0o644, flag: 'wx' })
     try {
       await link(tmp, path)
     } catch (e) {

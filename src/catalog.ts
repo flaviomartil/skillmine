@@ -1,6 +1,6 @@
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Embedder } from './embed/types.ts'
 import { chunkText, cosine } from './embed/math.ts'
 
@@ -78,6 +78,11 @@ export function parseFrontmatter(text: string): { fields: Record<string, string>
   return { fields, body: m[2] ?? '' }
 }
 
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
 export async function discoverSkills(opts: { home?: string; project?: string; dirs?: { path: string; scope: 'global' | 'local' }[] } = {}): Promise<Skill[]> {
   const dirs =
     opts.dirs ??
@@ -85,6 +90,7 @@ export async function discoverSkills(opts: { home?: string; project?: string; di
       ...globalSkillDirs(opts.home).map((path) => ({ path, scope: 'global' as const })),
       ...(opts.project ? localSkillDirs(opts.project).map((path) => ({ path, scope: 'local' as const })) : []),
     ]
+  const realProject = opts.project ? await realpath(opts.project).catch(() => resolve(opts.project!)) : undefined
   const seen = new Set<string>()
   const out: Skill[] = []
   for (const { path: dir, scope } of dirs) {
@@ -98,11 +104,19 @@ export async function discoverSkills(opts: { home?: string; project?: string; di
       const path = join(dir, e, 'SKILL.md')
       let real: string
       try {
-        real = await realpath(path)
+        const st = await lstat(path)
+        if (st.isSymbolicLink()) {
+          real = await realpath(path)
+          const folderReal = await realpath(join(dir, e))
+          if (!isWithin(folderReal, real)) continue
+        } else {
+          real = await realpath(path)
+        }
         if (!(await stat(real)).isFile()) continue
       } catch {
         continue
       }
+      if (scope === 'local' && realProject && !isWithin(realProject, real)) continue
       if (seen.has(real)) continue
       seen.add(real)
       let text: string

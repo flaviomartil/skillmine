@@ -43,7 +43,10 @@ function printable(t: string): boolean {
   return true
 }
 
+const MAX_DEPTH = 32
+
 function collectProtoStrings(b: Uint8Array, minLen: number, path: number[], out: ProtoString[]): void {
+  if (path.length >= MAX_DEPTH) return
   let i = 0
   const blen = b.length
   while (i < blen) {

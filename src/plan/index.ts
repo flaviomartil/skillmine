@@ -13,9 +13,9 @@ export function parsePlannerBackend(spec: string | undefined, fallback: PlannerB
 
 export function createPlanner(backend: PlannerBackend, model?: string): Planner | undefined {
   if (backend === 'none') return undefined
-  const custom = process.env.SKILLMINE_PLANNER_COMMAND
+  const custom = process.env.SKILLMINE_PLANNER_COMMAND?.trim()
   if (custom) {
-    const argv = custom.split(' ')
+    const argv = custom.split(/\s+/).filter(Boolean)
     return new CommandPlanner({ name: 'custom', argv, stdin: !argv.includes(PROMPT) })
   }
   const p = preset(backend, model ?? process.env.SKILLMINE_PLANNER_MODEL)

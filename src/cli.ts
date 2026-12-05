@@ -23,6 +23,7 @@ import { discoverSkills } from './catalog.ts'
 import { installThinSkill, uninstallThinSkill } from './install.ts'
 import { tick, acquireReflectLock, releaseReflectLock, updateLockOwner, startLockRefresh, readLastReflect, writeLastReflect, resolveReflectProject, claimInjection, CHILD_ENV, LOCK_TOKEN_ENV } from './reflect.ts'
 import { buildIndex, recordOffers } from './index-inject.ts'
+import { redactSecrets } from './util/redact.ts'
 
 const HELP = `skillmine — mine coding-agent sessions into skills
 
@@ -187,7 +188,7 @@ async function mineCmd(argv: string[]): Promise<number> {
     const lines = analysis.clusters.map((c) => {
       const v = analysis.verdicts.get(c.id)
       const p = run?.planned.find((x) => x.cluster.id === c.id)
-      return JSON.stringify({ id: c.id, client: c.rep.client, project: c.rep.project, members: c.members.length, projects: c.projects, signals: c.rep.signals, matches: c.matches, verdict: v, passed: v ? passes(v) : undefined, plan: p?.plan ? { summary: p.plan.summary, edits: p.plan.edits.map((e) => ({ action: e.action, name: e.name, reason: e.reason })) } : undefined, applied: p?.applied.map((a) => a.id), rejected: p?.rejected.map((r) => r.error), digest: clusterDigest(c) })
+      return JSON.stringify({ id: c.id, client: c.rep.client, project: c.rep.project, members: c.members.length, projects: c.projects, signals: c.rep.signals, matches: c.matches, verdict: v, passed: v ? passes(v) : undefined, plan: p?.plan ? { summary: redactSecrets(p.plan.summary), edits: p.plan.edits.map((e) => ({ action: e.action, name: e.name, reason: redactSecrets(e.reason) })) } : undefined, applied: p?.applied.map((a) => a.id), rejected: p?.rejected.map((r) => r.error), digest: redactSecrets(clusterDigest(c)) })
     })
     await writeFile(values.out, lines.join('\n') + '\n')
   }

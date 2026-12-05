@@ -39,6 +39,19 @@ describe('skillmine rows', () => {
     expect(full).toContain('[tools: Bash(pnpm test) FAILED]')
   })
 
+  test('digestRows redacts secrets in message text and tool args', async () => {
+    const sk = ['sk', 'ant', 'api03', 'abcdefghijklmnopqrstuvwx'].join('-')
+    const gh = ['ghp', '1234567890abcdefghijklmnopqrstuvwx'].join('_')
+    const rows = [
+      { role: 'user' as const, text: `use key ${sk}`, toolUses: [] },
+      { role: 'assistant' as const, text: 'ok', toolUses: [{ tool_use_id: 't1', tool: 'Bash', input: { command: `curl -H "Authorization: Bearer ${gh}"` } }] },
+    ]
+    const d = digestRows(rows)
+    expect(d).not.toContain(sk)
+    expect(d).not.toContain(gh)
+    expect(d).toContain('[REDACTED:')
+  })
+
   test('countToolCalls sums tool uses across rows', async () => {
     const use = (id: string) => ({ tool_use_id: id, tool: 'Bash', input: { command: 'ls' } })
     const rows = [

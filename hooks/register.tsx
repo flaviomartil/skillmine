@@ -4,8 +4,8 @@ import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 import type { Lesson, LessonAction } from '../types'
 import { plannerPrompt, parsePlanOutput } from '../src/plan/prompt.ts'
 import type { Edit, PlanInput } from '../src/plan/types.ts'
-import { cut, firstStringArg } from '../src/util/text.ts'
-import { isInjectedIndex } from '../src/util/internal.ts'
+import { cut, firstStringArg, isInjectedIndex } from '../src/util/text.ts'
+import { redactSecrets } from '../src/util/redact.ts'
 
 const GATE_CHARS = 6000
 const MARK = /\[skillmine:([a-z0-9_]+)\]/
@@ -32,8 +32,8 @@ export function digestRows(rows: readonly SessionMessage[], max = GATE_CHARS): s
   const lines: string[] = []
   for (const r of rows) {
     if (isInjectedIndex(r.role, r.text ?? '')) continue
-    const text = cut(r.text ?? '', 1200)
-    const tools = r.toolUses.length ? ` [tools: ${r.toolUses.map((t) => `${t.tool}(${firstStringArg(t.input)})${t.isError ? ' FAILED' : ''}`).join(', ')}]` : ''
+    const text = cut(redactSecrets(r.text ?? ''), 1200)
+    const tools = r.toolUses.length ? ` [tools: ${r.toolUses.map((t) => `${t.tool}(${redactSecrets(firstStringArg(t.input))})${t.isError ? ' FAILED' : ''}`).join(', ')}]` : ''
     if (!text && !tools) continue
     lines.push(`${r.role}: ${text}${tools}`)
   }
@@ -283,7 +283,7 @@ export const register: Register = (on, options) => {
   on('skill.prompt', async ($, e, next) => {
     if (e.skill !== 'skillmine') {
       $.clock.after(0, () => {
-        void runCli($, ['touch', e.skill, '--project', cwd], undefined, 30_000).catch(() => undefined)
+        void runCli($, ['touch', '--project', cwd, '--', e.skill], undefined, 30_000).catch(() => undefined)
       })
     }
     return next(e)

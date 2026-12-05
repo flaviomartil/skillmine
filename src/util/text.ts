@@ -1,3 +1,15 @@
+export const INDEX_MARKER = '[skillmine-index]'
+
+export function isInjectedIndex(role: string, text: string): boolean {
+  return role === 'user' && text.trimStart().startsWith(INDEX_MARKER)
+}
+
+export function maxBodyLines(): number {
+  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+  const n = Number(proc?.env?.SKILLMINE_BODY_MAX_LINES)
+  return Number.isInteger(n) && n > 0 ? n : 300
+}
+
 export function cut(s: string, max: number): string {
   const one = s.replace(/\s+/g, ' ').trim()
   return one.length > max ? one.slice(0, max - 1) + '…' : one

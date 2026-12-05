@@ -44,6 +44,10 @@ export function workspaceFromUris(uris: string): string {
   }
 }
 
+function isSafeId(id: string): boolean {
+  return Boolean(id) && id !== '.' && id !== '..' && !/[\\/\0]/.test(id)
+}
+
 function transcriptPath(root: string, id: string): string {
   return join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
 }
@@ -98,6 +102,7 @@ export class AntigravityReader implements Reader {
           )
           .all()
         for (const r of rows) {
+          if (!isSafeId(r.conversation_id)) continue
           if (r.parent_conversation_id) {
             childIds.add(r.conversation_id)
             continue
@@ -141,7 +146,7 @@ export class AntigravityReader implements Reader {
       brainDirs = []
     }
     for (const id of brainDirs) {
-      if (seen.has(id) || childIds.has(id)) continue
+      if (!isSafeId(id) || seen.has(id) || childIds.has(id)) continue
       const tPath = transcriptPath(this.root, id)
       try {
         const st = await stat(tPath)

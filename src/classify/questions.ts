@@ -1,4 +1,5 @@
 import type { ClassifyInput, Kind, Novelty } from './types.ts'
+import { redactSecrets } from '../util/redact.ts'
 
 export const KNOWLEDGE_INSTRUCTIONS =
   'Does this conversation window teach something reusable in a future, unrelated session: how a system or tool behaves, why a fix worked, a tradeoff that was decided, a non-obvious pitfall, or a correction of a wrong assumption? Executing tasks (running commands, editing files, committing, renaming) without explaining anything is not knowledge. Details that only matter inside this one codebase are not knowledge.'
@@ -44,7 +45,7 @@ export function buildJevRequest(input: ClassifyInput, model = 'jev-latest'): Jev
     targets.none = 'None of the listed skills is about this knowledge.'
     questions.target = { type: 'choice', instructions: 'Which listed skill is the right home for the knowledge in `window`?', criteria: targets }
   }
-  return { model, state: { window: input.digest, skills: input.catalog }, questions }
+  return { model, state: { window: redactSecrets(input.digest), skills: input.catalog }, questions }
 }
 
 export function haikuPrompt(input: ClassifyInput): string {
@@ -63,7 +64,7 @@ export function haikuPrompt(input: ClassifyInput): string {
     '',
     'Window:',
     '<window>',
-    input.digest,
+    redactSecrets(input.digest),
     '</window>',
     '',
     'JSON shape: {"knowledge": 0.0, "kind": "...", "novelty": "...", "target": null, "topics": []}',

@@ -1,5 +1,5 @@
-import { mkdir, readFile, writeFile, rename, unlink, appendFile, readdir, stat, rm, open } from 'node:fs/promises'
-import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, readFile, writeFile, rename, unlink, appendFile, readdir, stat, lstat, rm, open } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Client, Reader, SessionRef, Turn } from './types.ts'
@@ -72,9 +72,14 @@ export async function readGateState(path: string): Promise<GateState> {
 
 async function writeGateState(path: string, state: GateState): Promise<void> {
   await mkdir(join(path, '..'), { recursive: true })
-  const tmp = `${path}.${process.pid}.tmp`
-  await writeFile(tmp, JSON.stringify(state, null, 2) + '\n')
-  await rename(tmp, path)
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    await writeFile(tmp, JSON.stringify(state, null, 2) + '\n', { flag: 'wx' })
+    await rename(tmp, path)
+  } catch (e) {
+    await unlink(tmp).catch(() => undefined)
+    throw e
+  }
 }
 
 export function matchesSession(ref: SessionRef, id: string): boolean {
@@ -101,7 +106,7 @@ export async function cleanupGateState(home: string | Store = homedir(), now = D
         if (!/\.(json|lock)$/.test(f)) continue
         const p = join(dir, f)
         try {
-          if (now - (await stat(p)).mtimeMs > GATE_STATE_MAX_AGE_MS) await rm(p, { force: true })
+          if (now - (await lstat(p)).mtimeMs > GATE_STATE_MAX_AGE_MS) await rm(p, { force: true })
         } catch {
           continue
         }
@@ -147,17 +152,26 @@ export function freshDigest(turns: Turn[], from: number, max = MAX_DIGEST_CHARS)
 
 async function acquireLock(path: string, now: number, staleMs = 15 * 60_000): Promise<boolean> {
   const lock = `${path}.lock`
-  if (existsSync(lock)) {
+  await mkdir(join(lock, '..'), { recursive: true })
+  const tryCreate = async (): Promise<boolean> => {
     try {
-      const { ts } = JSON.parse(readFileSync(lock, 'utf8')) as { ts?: number }
-      if (ts && now - ts < staleMs) return false
-    } catch {
-      /* corrupt lock, take it */
+      await writeFile(lock, JSON.stringify({ pid: process.pid, ts: now }), { flag: 'wx' })
+      return true
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false
+      throw e
     }
   }
-  await mkdir(join(lock, '..'), { recursive: true })
-  await writeFile(lock, JSON.stringify({ pid: process.pid, ts: now }))
-  return true
+  if (await tryCreate()) return true
+  try {
+    const raw = await readFile(lock, 'utf8')
+    const { ts } = JSON.parse(raw) as { ts?: number }
+    if (typeof ts === 'number' && Number.isFinite(ts) && now - ts < staleMs) return false
+  } catch {
+    /* corrupt or gone lock */
+  }
+  await unlink(lock).catch(() => undefined)
+  return tryCreate()
 }
 
 async function releaseLock(path: string): Promise<void> {

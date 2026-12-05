@@ -16,7 +16,12 @@ export const PROMPT = '{prompt}'
 
 export type Preset = { argv: string[]; stdin: boolean }
 
+const SAFE_MODEL_RE = /^[^-\s\u0000-\u001f][^\s\u0000-\u001f]*$/
+
 export function preset(backend: Exclude<PlannerBackend, 'none'>, model?: string): Preset {
+  if (model !== undefined && !SAFE_MODEL_RE.test(model)) {
+    throw new Error(`invalid planner model "${model.slice(0, 40)}"`)
+  }
   switch (backend) {
     case 'claude':
       return { argv: ['claude', '-p', '--model', model ?? 'sonnet', '--output-format', 'json'], stdin: true }

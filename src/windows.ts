@@ -1,5 +1,6 @@
 import type { Turn, Window, Signal } from './types.ts'
 import { cut } from './util/jsonl.ts'
+import { redactSecrets } from './util/redact.ts'
 
 export const MAX_DIGEST_CHARS = 6000
 const MIN_TURNS = 2
@@ -16,8 +17,8 @@ export function windowScore(signals: Signal[]): number {
 }
 
 export function digestTurn(t: Turn): string {
-  const tools = t.tools.length ? ` [tools: ${t.tools.map((c) => `${c.name}(${c.arg})${c.failed ? ' FAILED' : ''}`).join(', ')}]` : ''
-  return `${t.role}: ${cut(t.text, 1200)}${tools}`
+  const tools = t.tools.length ? ` [tools: ${t.tools.map((c) => `${c.name}(${redactSecrets(c.arg)})${c.failed ? ' FAILED' : ''}`).join(', ')}]` : ''
+  return `${t.role}: ${cut(redactSecrets(t.text), 1200)}${tools}`
 }
 
 export function signalsOf(turns: Turn[]): Signal[] {

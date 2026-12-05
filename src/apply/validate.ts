@@ -1,26 +1,40 @@
 import type { Edit } from '../plan/types.ts'
 import { parseFrontmatter, type Skill } from '../catalog.ts'
+import { maxBodyLines } from '../util/text.ts'
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{2,60}$/
 const TICKET_NAME_RE = /(^|-)(pr|issue|ticket|card|bug|fix|task)-?\d+|-\d{3,}(-|$)/
-const REFERENCE_FILE_RE = /^[a-z0-9][a-z0-9-]{1,60}\.md$/
+export const REFERENCE_FILE_RE = /^[a-z0-9][a-z0-9-]{1,60}\.md$/
 export const MAX_BODY = 24_000
 export const MAX_DESCRIPTION = 250
-export function maxBodyLines(): number {
-  return intEnv('SKILLMINE_BODY_MAX_LINES', 300)
-}
+export { maxBodyLines }
 const PLACEHOLDER_RE = /\b(TODO|FIXME|XXX):|<(?:TODO|FIXME|XXX|TBD|PLACEHOLDER|REPLACE[_ ]?ME|INSERT[_ ]?HERE|FILL[_ ]?IN)>/
-
-function intEnv(name: string, fallback: number): number {
-  const n = Number(process.env[name])
-  return Number.isInteger(n) && n > 0 ? n : fallback
-}
 
 export function bodyLines(text: string): number {
   return text.split(/\r?\n/).filter((l) => l.trim()).length
 }
 
-const SECRET_RE = /(sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY|Bearer [A-Za-z0-9._-]{24,}|[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]{3,}@[^\s\/]+|(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|client[_-]?secret)(?:_[A-Za-z0-9_]+)?\s*[=:]\s*['"]?(?!process\.env\.|\$)[A-Za-z0-9+/._-]{12,})/i
+const SECRET_PATTERNS: RegExp[] = [
+  /(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_-]{20,})/i,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/,
+  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/,
+  /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/,
+  /\bBearer [A-Za-z0-9._~+/=-]{20,}/i,
+  /\bBasic [A-Za-z0-9+/=]{16,}/i,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]{3,}@[^\s\/]+/i,
+  /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|client[_-]?secret)(?:_[A-Za-z0-9_]+)?['"]?\s*[=:]\s*['"]?(?!process\.env\.|\$|\[REDACTED)[A-Za-z0-9+/._-]{12,}/i,
+]
+
+function matchSecret(text: string): string | undefined {
+  for (const re of SECRET_PATTERNS) {
+    const m = re.exec(text)
+    if (m) return m[0]
+  }
+  return undefined
+}
 const LOG_RE = /\b20\d{2}-\d{2}-\d{2}\b|\bPR\s*#?\d{2,}\b|#\d{3,}\b|\b(issue|ticket|card)\s+#?\d{2,}\b/i
 const ESCALATION_MARKERS = ['[[mcp]]', '[[hooks]]', '[[plugins]]', '[[mods]]', '[policy]', 'vault:', 'op://'] as const
 
@@ -44,13 +58,13 @@ export function validateEdit(edit: Edit, catalog: Map<string, Skill>, opts: { al
   if (TICKET_NAME_RE.test(edit.name)) return fail(edit, `name looks like a ticket or one-off: "${cleanLabel(edit.name)}"`)
   const badSource = edit.sources.find((src) => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]|-->/.test(src))
   if (badSource !== undefined) return fail(edit, 'source contains a control character, newline or "-->"')
-  const reasonHit = SECRET_RE.exec(edit.reason ?? '')
-  if (reasonHit) return fail(edit, `reason looks like it contains a secret (${secretLabel(reasonHit[0])})`)
+  const reasonHit = matchSecret(edit.reason ?? '')
+  if (reasonHit) return fail(edit, `reason looks like it contains a secret (${secretLabel(reasonHit)})`)
   const reasonForbidden = forbiddenLessonText(edit.reason ?? '')
   if (reasonForbidden) return fail(edit, reasonForbidden)
   for (const src of edit.sources) {
-    const hit = SECRET_RE.exec(src)
-    if (hit) return fail(edit, `source looks like it contains a secret (${secretLabel(hit[0])})`)
+    const hit = matchSecret(src)
+    if (hit) return fail(edit, `source looks like it contains a secret (${secretLabel(hit)})`)
   }
   const existing = catalog.get(edit.name)
   if (edit.action === 'create') {
@@ -76,16 +90,16 @@ export function validateEdit(edit: Edit, catalog: Map<string, Skill>, opts: { al
 
 export function cleanLabel(value: string, max = 80): string {
   const text = String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim()
-  if (SECRET_RE.test(text)) return '[redacted]'
+  if (matchSecret(text)) return '[redacted]'
   return text.length > max ? `${text.slice(0, max - 3)}...` : text
 }
 
 export function safeReason(reason: string): string {
-  return SECRET_RE.test(reason) ? '' : reason
+  return matchSecret(reason) ? '' : reason
 }
 
 export function safeSources(sources: string[]): string[] {
-  return sources.filter((src) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|-->/.test(src) && !SECRET_RE.test(src))
+  return sources.filter((src) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|-->/.test(src) && !matchSecret(src))
 }
 
 export function checkDescription(description: string): string | undefined {
@@ -93,8 +107,8 @@ export function checkDescription(description: string): string | undefined {
   if (!d) return 'description missing'
   if (d.length > MAX_DESCRIPTION) return `description over ${MAX_DESCRIPTION} chars`
   if (/[\r\n]/.test(d)) return 'description must be a single line'
-  const secret = SECRET_RE.exec(d)
-  if (secret) return `description looks like it contains a secret (${secretLabel(secret[0])})`
+  const secret = matchSecret(d)
+  if (secret) return `description looks like it contains a secret (${secretLabel(secret)})`
   const forbidden = forbiddenLessonText(d)
   if (forbidden) return forbidden
   if (PLACEHOLDER_RE.test(d)) return 'description contains a placeholder'
@@ -104,11 +118,16 @@ export function checkDescription(description: string): string | undefined {
 export function secretLabel(match: string): string {
   if (/^sk[-_]/i.test(match)) return 'sk-...'
   if (/^ghp_/.test(match)) return 'ghp_...'
+  if (/^gh[ousr]_/.test(match)) return 'gh_...'
   if (/^github_pat_/.test(match)) return 'github_pat_...'
   if (/^AKIA/.test(match)) return 'AKIA...'
+  if (/^ASIA/.test(match)) return 'ASIA...'
+  if (/^AIza/.test(match)) return 'AIza...'
   if (/^xox/.test(match)) return 'xox...'
+  if (/^eyJ/.test(match)) return 'jwt'
   if (/^-----BEGIN/.test(match)) return 'private key'
   if (/^Bearer/i.test(match)) return 'bearer token'
+  if (/^Basic/i.test(match)) return 'basic auth'
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(match)) return 'credential_url'
   return /^(password|passwd|secret|token|api[_-]?key|client[_-]?secret)/i.exec(match)?.[1]?.toLowerCase() ?? 'secret'
 }
@@ -128,8 +147,8 @@ export function lintRendered(text: string, opts: { description?: boolean } = {})
   if (PLACEHOLDER_RE.test(fields.description)) return { ok: false, reason: 'description contains a placeholder' }
   const lines = bodyLines(body)
   if (lines > maxBodyLines()) return { ok: false, reason: `body is ${lines} non-blank lines (over ${maxBodyLines()})` }
-  const secret = SECRET_RE.exec(text)
-  if (secret) return { ok: false, reason: `skill text looks like it contains a secret (${secretLabel(secret[0])})` }
+  const secret = matchSecret(text)
+  if (secret) return { ok: false, reason: `skill text looks like it contains a secret (${secretLabel(secret)})` }
   const forbidden = forbiddenLessonText(body)
   if (forbidden) return { ok: false, reason: forbidden }
   if (PLACEHOLDER_RE.test(body)) return { ok: false, reason: 'body contains a TODO or placeholder' }
@@ -141,8 +160,8 @@ function checkContent(edit: Edit, content: string, limitLines = false): Validati
   if (!trimmed) return fail(edit, 'empty content', true)
   if (trimmed.length > MAX_BODY) return fail(edit, `content over ${MAX_BODY} chars`, true)
   if (/^---\r?\n/.test(trimmed)) return fail(edit, 'content must not include frontmatter', true)
-  const secret = SECRET_RE.exec(trimmed)
-  if (secret) return fail(edit, `content looks like it contains a secret (${secretLabel(secret[0])})`, true)
+  const secret = matchSecret(trimmed)
+  if (secret) return fail(edit, `content looks like it contains a secret (${secretLabel(secret)})`, true)
   const forbidden = forbiddenLessonText(trimmed)
   if (forbidden) return fail(edit, forbidden, true)
   if (limitLines && bodyLines(trimmed) > maxBodyLines()) return fail(edit, `content is ${bodyLines(trimmed)} non-blank lines (over ${maxBodyLines()}); move detail into references`, true)

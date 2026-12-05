@@ -5,6 +5,7 @@ import { passes } from './classify/types.ts'
 import { discoverSkills, embedCatalog, matchCatalog, type Skill, type CatalogMatch } from './catalog.ts'
 import type { PlanInput, Scope } from './plan/types.ts'
 import { Store, sha256 } from './apply/store.ts'
+import { redactSecrets } from './util/redact.ts'
 
 export type PlanInputParts = {
   digest: string
@@ -59,18 +60,19 @@ export type Prepared = {
 }
 
 export async function prepare(digest: string, opts: PrepareOptions): Promise<Prepared> {
+  const safeDigest = redactSecrets(digest)
   const skillsList = await discoverSkills({ home: opts.home, project: opts.project || undefined })
   const skills = new Map(skillsList.map((s) => [s.name, s]))
   let matches: CatalogMatch[] = []
   if (opts.embedder && skillsList.length) {
     const catalog = await embedCatalog(skillsList, opts.embedder)
-    const [vec] = await opts.embedder.embed([digest.slice(0, 1500)])
+    const [vec] = await opts.embedder.embed([safeDigest.slice(0, 1500)])
     if (vec) matches = matchCatalog(vec, catalog)
   }
   let verdict: Verdict | undefined
-  if (opts.classifier) verdict = await opts.classifier.classify({ digest, catalog: matches.map((m) => ({ name: m.name, description: m.description })) })
+  if (opts.classifier) verdict = await opts.classifier.classify({ digest: safeDigest, catalog: matches.map((m) => ({ name: m.name, description: m.description })) })
   const recent = opts.store ? await opts.store.recentSummaries(20) : []
   const expectedSha = new Map<string, string>()
-  const input = await planInputFor({ digest, verdict, scope: 'local', project: opts.project, matches, sources: opts.sources ?? [], skills, recent, expectedSha })
+  const input = await planInputFor({ digest: safeDigest, verdict, scope: 'local', project: opts.project, matches, sources: opts.sources ?? [], skills, recent, expectedSha })
   return { verdict, passed: verdict ? passes(verdict) : true, input, expected: Object.fromEntries(expectedSha) }
 }

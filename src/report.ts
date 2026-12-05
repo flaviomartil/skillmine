@@ -2,6 +2,7 @@ import type { MineResult } from './mine.ts'
 import type { Analysis } from './analyze.ts'
 import { passes } from './classify/types.ts'
 import { CLIENTS } from './types.ts'
+import { redactSecrets } from './util/redact.ts'
 
 export function dryReport(r: MineResult, samples: number): string {
   const lines: string[] = []
@@ -65,7 +66,7 @@ export function analysisReport(a: Analysis, samples: number): string {
   if (a.errors.length) {
     lines.push('')
     lines.push(`errors (${a.errors.length})`)
-    for (const e of a.errors.slice(0, 5)) lines.push(`  ${e.cluster}: ${e.error}`)
+    for (const e of a.errors.slice(0, 5)) lines.push(`  ${e.cluster}: ${redactSecrets(e.error)}`)
   }
   return lines.join('\n')
 }
@@ -89,7 +90,7 @@ export function runReport(run: import('./run.ts').RunResult): string {
   lines.push(`  clusters planned ${t.clusters}, planner calls ${t.plannerCalls}, edits proposed ${t.edits}, applied ${t.applied}, rejected ${t.rejected}, planner errors ${t.errors}`)
   for (const p of run.planned) {
     if (!p.plan && !p.error) continue
-    lines.push(`--- ${p.cluster.id}  ${p.error ? 'ERROR ' + p.error.slice(0, 160) : p.plan!.summary || '(no summary)'}`)
+    lines.push(`--- ${p.cluster.id}  ${p.error ? 'ERROR ' + redactSecrets(p.error).slice(0, 160) : redactSecrets(p.plan!.summary) || '(no summary)'}`)
     for (const a of p.applied) lines.push(`    applied   ${a.action.padEnd(13)} ${a.name}  ${a.path}`)
     for (const r of p.rejected) lines.push(`    ${r.status.padEnd(9)} ${r.action.padEnd(13)} ${r.name}  ${r.error}`)
     if (p.plan && !p.plan.edits.length) lines.push('    (no edits)')

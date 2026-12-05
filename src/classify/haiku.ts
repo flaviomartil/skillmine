@@ -28,7 +28,8 @@ export class HaikuClassifier implements Classifier {
   private runner: Runner
 
   constructor(opts: HaikuOptions = {}) {
-    this.command = opts.command ?? (process.env.SKILLMINE_HAIKU_COMMAND ? process.env.SKILLMINE_HAIKU_COMMAND.split(' ') : ['claude', '-p', '--model', 'haiku', '--output-format', 'json'])
+    const custom = process.env.SKILLMINE_HAIKU_COMMAND?.trim()
+    this.command = opts.command ?? (custom ? custom.split(/\s+/).filter(Boolean) : ['claude', '-p', '--model', 'haiku', '--output-format', 'json'])
     this.cwd = opts.cwd ?? (process.env.SKILLMINE_HAIKU_CWD || undefined) ?? join(defaultStoreRoot(), 'empty')
     this.runner = opts.runner ?? defaultRunner
   }

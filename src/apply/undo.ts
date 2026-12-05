@@ -1,7 +1,8 @@
 import { readFile, unlink, lstat, rename, mkdir, readdir, symlink, readlink, realpath } from 'node:fs/promises'
-import { dirname, join, resolve, basename } from 'node:path'
+import { dirname, isAbsolute, join, resolve, basename } from 'node:path'
 import { Store, sha256, type LedgerEntry } from './store.ts'
 import { atomicWrite, removeDir } from './writer.ts'
+import { NAME_RE, REFERENCE_FILE_RE } from './validate.ts'
 
 export type UndoTarget = { last: true } | { id: string } | { run: string }
 
@@ -52,10 +53,26 @@ async function currentSha(path: string): Promise<string | null> {
   }
 }
 
+function hasUnsafePath(p: string): boolean {
+  if (!p || !isAbsolute(p) || p.includes('\0')) return true
+  return p.split(/[\\/]/).includes('..')
+}
+
 async function revert(store: Store, entry: LedgerEntry): Promise<void> {
+  if (hasUnsafePath(entry.path)) throw new Error('ledger entry path is unsafe; refusing to undo')
   if (entry.action === 'archive') {
-    if (!entry.archivedTo) throw new Error('archive entry has no archivedTo')
+    if (!entry.archivedTo || hasUnsafePath(entry.archivedTo)) throw new Error('archive entry has no valid archivedTo')
+    if (basename(entry.path) !== 'SKILL.md') throw new Error('archive entry path is not a SKILL.md; refusing to undo')
     const dest = dirname(entry.path)
+    if (!NAME_RE.test(basename(dest))) throw new Error('archive entry has invalid skill folder name; refusing to undo')
+    const expectedArchiveDir = join(dirname(dest), '.archive')
+    if (dirname(entry.archivedTo) !== expectedArchiveDir) {
+      throw new Error('archivedTo is outside the skill archive directory; refusing to undo')
+    }
+    const archivedStat = await lstat(entry.archivedTo)
+    if (archivedStat.isSymbolicLink() || !archivedStat.isDirectory()) {
+      throw new Error('archivedTo is a symlink or not a directory; refusing to undo')
+    }
     try {
       await lstat(dest)
       throw new Error(`"${dest}" exists again; refusing to restore over it`)
@@ -65,6 +82,7 @@ async function revert(store: Store, entry: LedgerEntry): Promise<void> {
     await mkdir(dirname(dest), { recursive: true })
     await rename(entry.archivedTo, dest)
     for (const link of entry.symlinks ?? []) {
+      if (hasUnsafePath(link)) continue
       try {
         await lstat(link)
       } catch {
@@ -74,10 +92,24 @@ async function revert(store: Store, entry: LedgerEntry): Promise<void> {
     }
     return
   }
+  try {
+    const entrySt = await lstat(entry.path)
+    if (entrySt.isSymbolicLink() || !entrySt.isFile()) {
+      throw new Error(`"${entry.path}" is a symlink or not a regular file; refusing to undo`)
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
   const now = await currentSha(entry.path)
   if (now !== entry.after) throw new Error(`"${entry.path}" changed after Skillmine wrote it; refusing to undo`)
   if (entry.action === 'create') {
+    if (basename(entry.path) !== 'SKILL.md') throw new Error('create entry path is not a SKILL.md; refusing to undo')
     const dir = dirname(entry.path)
+    if (!NAME_RE.test(basename(dir))) throw new Error('create entry has invalid skill folder name; refusing to undo')
+    const dirSt = await lstat(dir)
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new Error(`"${dir}" is a symlink or not a directory; refusing to delete`)
+    }
     const all = await store.entries()
     const reverted = new Set(all.filter((e) => e.rollbackOf).map((e) => e.rollbackOf!))
     const written = new Map<string, string | null>()
@@ -85,10 +117,21 @@ async function revert(store: Store, entry: LedgerEntry): Promise<void> {
     const extras = (await readdir(dir)).filter((f) => f !== 'SKILL.md' && f !== 'references' && !f.startsWith('.usage.'))
     const refsDir = join(dir, 'references')
     try {
-      for (const f of await readdir(refsDir)) {
-        const expected = written.get(join(refsDir, f))
-        const current = expected ? await currentSha(join(refsDir, f)) : null
-        if (!expected || current !== expected) extras.push(`references/${f}`)
+      const refsSt = await lstat(refsDir)
+      if (refsSt.isSymbolicLink() || !refsSt.isDirectory()) {
+        extras.push('references')
+      } else {
+        for (const f of await readdir(refsDir)) {
+          const refPath = join(refsDir, f)
+          const refSt = await lstat(refPath)
+          if (refSt.isSymbolicLink() || !refSt.isFile()) {
+            extras.push(`references/${f}`)
+            continue
+          }
+          const expected = written.get(refPath)
+          const current = expected ? await currentSha(refPath) : null
+          if (!expected || current !== expected) extras.push(`references/${f}`)
+        }
       }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
@@ -96,6 +139,7 @@ async function revert(store: Store, entry: LedgerEntry): Promise<void> {
     if (extras.length) throw new Error(`"${dir}" has files Skillmine did not write (${extras.join(', ')}); refusing to delete`)
     const realDir = await realish(dir)
     for (const link of entry.symlinks ?? []) {
+      if (hasUnsafePath(link)) continue
       try {
         if (!(await lstat(link)).isSymbolicLink()) continue
         const to = resolve(dirname(link), await readlink(link))
@@ -106,6 +150,15 @@ async function revert(store: Store, entry: LedgerEntry): Promise<void> {
     }
     await removeDir(dir)
     return
+  }
+  if (entry.action === 'add_reference') {
+    if (basename(dirname(entry.path)) !== 'references' || !REFERENCE_FILE_RE.test(basename(entry.path))) {
+      throw new Error('reference entry path is unsafe; refusing to undo')
+    }
+    const refsSt = await lstat(dirname(entry.path))
+    if (refsSt.isSymbolicLink() || !refsSt.isDirectory()) {
+      throw new Error('references directory is a symlink; refusing to undo')
+    }
   }
   if (entry.before === null) {
     await unlink(entry.path)

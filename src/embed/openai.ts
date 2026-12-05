@@ -1,4 +1,5 @@
 import type { Embedder } from './types.ts'
+import { redactSecrets } from '../util/redact.ts'
 
 export type OpenAIEmbedOptions = {
   baseUrl?: string
@@ -26,7 +27,7 @@ export class OpenAIEmbedder implements Embedder {
   async embed(texts: string[]): Promise<Float32Array[]> {
     const out: Float32Array[] = []
     for (let i = 0; i < texts.length; i += this.batch) {
-      const slice = texts.slice(i, i + this.batch)
+      const slice = texts.slice(i, i + this.batch).map((t) => redactSecrets(t))
       const res = await this.fetchFn(`${this.baseUrl}/v1/embeddings`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${this.apiKey}` },
