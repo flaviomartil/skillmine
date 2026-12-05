@@ -15,17 +15,17 @@ export function bodyLines(text: string): number {
 }
 
 const SECRET_PATTERNS: RegExp[] = [
-  /(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_-]{20,})/i,
-  /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/,
+  /(?<![A-Za-z0-9_-])(?:sk-ant-[A-Za-z0-9_-]{16,256}|sk-proj-[A-Za-z0-9_-]{16,256}|sk[-_][A-Za-z0-9_-]{20,256})/i,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{20,256}|github_pat_[A-Za-z0-9_]{20,256})\b/,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
-  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/,
-  /\bBearer [A-Za-z0-9._~+/=-]{20,}/i,
-  /\bBasic [A-Za-z0-9+/=]{16,}/i,
-  /[a-z][a-z0-9+.-]*:\/\/[^\s:@\/]+:[^\s@\/]{3,}@[^\s\/]+/i,
-  /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|client[_-]?secret)(?:_[A-Za-z0-9_]+)?['"]?\s*[=:]\s*['"]?(?!process\.env\.|\$|\[REDACTED)[A-Za-z0-9+/._-]{12,}/i,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,256}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,512}\.eyJ[A-Za-z0-9_-]{10,1024}\.[A-Za-z0-9_-]{10,512}\b/,
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY/,
+  /\bBearer\s{1,8}[A-Za-z0-9._~+/=-]{20,2048}/i,
+  /\bBasic\s{1,8}[A-Za-z0-9+/=]{16,2048}/i,
+  /(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]{0,19}:\/\/[^\s:@\/]{1,128}:[^\s@\/]{3,256}@[^\s\/]{1,256}/i,
+  /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|client[_-]?secret)(?:_[A-Za-z0-9_]{1,40})?['"]?\s{0,8}[=:]\s{0,8}['"]?(?!process\.env\.|\$|\[REDACTED)[A-Za-z0-9+/._-]{12,512}/i,
 ]
 
 function matchSecret(text: string): string | undefined {

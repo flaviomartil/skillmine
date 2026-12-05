@@ -160,6 +160,27 @@ describe('secret redaction', () => {
       }
     }
   })
+
+  test('redaction and validation regexes finish quickly on adversarial 20KB inputs (ReDoS)', () => {
+    const payloads = [
+      'a_'.repeat(10_000),
+      'a'.repeat(20_000),
+      'a'.repeat(40).concat(' ').repeat(500),
+      'http://user:'.repeat(1_800),
+      'a://b:c'.repeat(3_000),
+      'password' + ' '.repeat(20_000) + '=x',
+      'Bearer ' + ' '.repeat(20_000) + 'x',
+      ('-----BEGIN ' + 'PRIVATE KEY-----').repeat(700),
+    ]
+    const cat = new Map()
+    const t0 = performance.now()
+    for (const p of payloads) {
+      redactSecrets(p)
+      validateEdit({ action: 'create', kind: 'skill', name: 'safe-skill', scope: 'local', description: 'Desc.', content: p, reason: 'r', sources: [] }, cat)
+    }
+    const elapsedMs = performance.now() - t0
+    expect(elapsedMs).toBeLessThan(200)
+  })
 })
 
 describe('path traversal and symlink defenses', () => {
