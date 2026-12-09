@@ -7,3 +7,8 @@ dist/
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+
+# fast-anything transient profiler/state/recording snippets
+.fast/cpuprof/
+.fast/state.json
+.fast/ports/*/TASK.md

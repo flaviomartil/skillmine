@@ -12,7 +12,7 @@ const CRED_URL_RE = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]{0,19}:\/\/)[^\s:@\/]{1
 const ASSIGN_RE =
   /((?<![A-Za-z0-9_])[A-Za-z0-9_]{0,40}(?:password|passwd|secret|token|api[_-]?key|client[_-]?secret|access[_-]?key|private[_-]?key)(?:_[A-Za-z0-9_]{1,40})?['"]?\s{0,8}[=:]\s{0,8}['"]?)(?!process\.env\.|\$|\[REDACTED)[A-Za-z0-9+/._=-]{12,512}(['"]?)/gi
 
-export function redactSecrets(text: string): string {
+export let redactSecrets = function redactSecrets(text: string): string {
   if (!text) return text
   return text
     .replace(PEM_BLOCK_RE, '[REDACTED:private_key]')
@@ -27,4 +27,26 @@ export function redactSecrets(text: string): string {
     .replace(BASIC_RE, '$1 [REDACTED:credentials]')
     .replace(CRED_URL_RE, '$1[REDACTED:credentials]@$2')
     .replace(ASSIGN_RE, '$1[REDACTED:secret]$2')
+}
+
+const jsRedactSecrets = redactSecrets
+
+// >>> fast-anything: src.util.redact.redactSecrets >>>
+// Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the JavaScript above instead.
+// Undo with:  fast-anything disable src.util.redact.redactSecrets
+if (!process.env.FAST_ANYTHING_DISABLE) {
+  try {
+    redactSecrets = process.getBuiltinModule("node:module").createRequire(import.meta.url)("../../.fast/lib/fa_src_util_redact_redactsecrets.node").redactSecrets;
+  } catch {}
+}
+// <<< fast-anything: src.util.redact.redactSecrets <<<
+
+if (!process.env.FAST_ANYTHING_DISABLE && import.meta.url.startsWith('file:///$bunfs/') && redactSecrets === jsRedactSecrets) {
+  try {
+    const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs')
+    const path = process.getBuiltinModule('node:path') as typeof import('node:path')
+    const mod = process.getBuiltinModule('node:module') as typeof import('node:module')
+    const exe = fs.realpathSync(process.execPath)
+    redactSecrets = mod.createRequire(exe)(path.join(path.dirname(exe), '../.fast/lib/fa_src_util_redact_redactsecrets.node')).redactSecrets
+  } catch {}
 }
