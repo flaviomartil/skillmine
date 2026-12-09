@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, rename, unlink, appendFile, readdir, stat, lstat, rm, open } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Client, Reader, SessionRef, Turn } from './types.ts'
 import { digestTurn, MAX_DIGEST_CHARS } from './windows.ts'
 import { prepare, type Prepared } from './prepare.ts'
@@ -43,6 +43,7 @@ export type GateOptions = {
 
 export type GateResult = {
   status: GateStatus
+  session?: string
   reason?: string
   stops: number
   freshTurns: number
@@ -178,28 +179,60 @@ async function releaseLock(path: string): Promise<void> {
   await unlink(`${path}.lock`).catch(() => undefined)
 }
 
+async function resolveCodexProjectRollout(reader: Reader, refs: SessionRef[], project: string): Promise<SessionRef | undefined> {
+  const target = resolve(project)
+  const ordered = [...refs].sort((a, b) => b.mtime - a.mtime)
+  const direct = ordered.find((r) => Boolean(r.project) && resolve(r.project) === target)
+  if (direct) return direct
+  let inspected = 0
+  for (const ref of ordered) {
+    if (ref.project) continue
+    if (inspected >= 8) break
+    inspected++
+    const turns = await reader.read(ref).catch(() => [] as Turn[])
+    const p = turns[0]?.project
+    if (p && resolve(p) === target) return ref
+  }
+  return undefined
+}
+
 export async function gate(opts: GateOptions): Promise<GateResult> {
   const now = opts.now ?? Date.now()
   const every = Math.max(1, opts.every ?? 3)
   const cooldownMs = opts.cooldownMs ?? 20 * 60_000
   const dir = opts.stateDir ?? gateStateDir(opts.store)
   await cleanupGateState(opts.home ?? opts.store, now, dir)
-  const file = stateFile(dir, opts.client, opts.session)
+  const since = now - (opts.lookbackDays ?? 30) * DAY
+  const reader = opts.readers[opts.client]
+
+  let targetSession = opts.session
+  let cachedRefs: SessionRef[] | undefined
+  if (opts.client === 'codex' && opts.session === 'hook-session') {
+    if (!reader || !opts.project) {
+      return { status: 'skipped', session: opts.session, reason: 'codex hook-session placeholder skipped without project', stops: 0, freshTurns: 0, applied: [], rejected: [] }
+    }
+    cachedRefs = await reader.discover({ since, project: opts.project }).catch(() => [] as SessionRef[])
+    const match = await resolveCodexProjectRollout(reader, cachedRefs, opts.project)
+    if (!match) {
+      return { status: 'skipped', session: opts.session, reason: `codex hook-session placeholder skipped (no matching rollout for ${opts.project})`, stops: 0, freshTurns: 0, applied: [], rejected: [] }
+    }
+    targetSession = match.id
+  }
+
+  const file = stateFile(dir, opts.client, targetSession)
   const state = await readGateState(file)
   state.stops += 1
   state.updated = now
   await writeGateState(file, state)
-  const base = { stops: state.stops, freshTurns: 0, applied: [] as LedgerEntry[], rejected: [] as LedgerEntry[] }
+  const base = { session: targetSession, stops: state.stops, freshTurns: 0, applied: [] as LedgerEntry[], rejected: [] as LedgerEntry[] }
 
   if (!opts.force && state.stops % every !== 0) return { ...base, status: 'skipped', reason: `stop ${state.stops} of every ${every}` }
   if (!(await acquireLock(file, now))) return { ...base, status: 'locked', reason: 'another gate is running for this session' }
   try {
-    const reader = opts.readers[opts.client]
     if (!reader) return { ...base, status: 'not-found', reason: `no reader for ${opts.client}` }
-    const since = now - (opts.lookbackDays ?? 30) * DAY
-    const refs = await reader.discover({ since }).catch(() => [] as SessionRef[])
-    const ref = refs.find((r) => matchesSession(r, opts.session))
-    if (!ref) return { ...base, status: 'not-found', reason: `session ${opts.session} not found for ${opts.client}` }
+    const refs = cachedRefs ?? (await reader.discover({ since }).catch(() => [] as SessionRef[]))
+    const ref = refs.find((r) => matchesSession(r, targetSession))
+    if (!ref) return { ...base, status: 'not-found', reason: `session ${targetSession} not found for ${opts.client}` }
     const turns = await reader.read(ref)
     const from = Math.min(state.gatedTurns, turns.length)
     const fresh = turns.slice(from)

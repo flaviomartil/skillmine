@@ -1,5 +1,7 @@
+import { createReadStream } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { join, basename } from 'node:path'
+import { createInterface } from 'node:readline'
 import type { Reader, SessionRef, Turn, DiscoverOptions, ToolCall } from '../types.ts'
 import { readJsonl, firstStringArg, parseJsonSafe, toMillis, cut } from '../util/jsonl.ts'
 
@@ -34,23 +36,67 @@ async function* walk(dir: string, depth: number): AsyncGenerator<string> {
   }
 }
 
+function isSubagentSource(source: unknown): boolean {
+  if (source === 'subagent') return true
+  return Boolean(source && typeof source === 'object' && 'subagent' in source)
+}
+
+async function readFirstSessionMeta(path: string): Promise<{ cwd: string; subagent: boolean } | undefined> {
+  const stream = createReadStream(path, { encoding: 'utf8' })
+  const rl = createInterface({ input: stream, crlfDelay: Infinity })
+  let lines = 0
+  try {
+    for await (const raw of rl) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      lines++
+      const parsed = parseJsonSafe(trimmed) as Line | undefined
+      if (parsed?.type === 'session_meta') {
+        const p = parsed.payload ?? {}
+        return {
+          cwd: typeof p.cwd === 'string' ? p.cwd : '',
+          subagent: isSubagentSource(p.source),
+        }
+      }
+      if (lines >= 10) break
+    }
+  } catch {
+    return undefined
+  } finally {
+    rl.close()
+    stream.destroy()
+  }
+  return undefined
+}
+
 export class CodexReader implements Reader {
   readonly client = 'codex' as const
-  constructor(private root: string) {}
+  private roots: string[]
+  constructor(roots: string | string[]) {
+    this.roots = Array.isArray(roots) ? roots : [roots]
+  }
 
   async discover(opts: DiscoverOptions): Promise<SessionRef[]> {
-    const out: SessionRef[] = []
-    for await (const path of walk(this.root, 4)) {
-      let st
-      try {
-        st = await stat(path)
-      } catch {
-        continue
+    const byId = new Map<string, SessionRef>()
+    for (const root of this.roots) {
+      for await (const path of walk(root, 4)) {
+        let st
+        try {
+          st = await stat(path)
+        } catch {
+          continue
+        }
+        if (st.mtimeMs < opts.since) continue
+        const meta = await readFirstSessionMeta(path)
+        if (meta?.subagent) continue
+        const id = basename(path, '.jsonl')
+        const prev = byId.get(id)
+        if (!prev || st.mtimeMs > prev.mtime) {
+          byId.set(id, { client: 'codex', id, path, project: meta?.cwd ?? '', mtime: st.mtimeMs })
+        }
       }
-      if (st.mtimeMs < opts.since) continue
-      out.push({ client: 'codex', id: basename(path, '.jsonl'), path, project: '', mtime: st.mtimeMs })
     }
-    return out
+    return [...byId.values()]
   }
 
   async read(ref: SessionRef): Promise<Turn[]> {
@@ -58,14 +104,19 @@ export class CodexReader implements Reader {
     const calls = new Map<string, ToolCall>()
     let project = ref.project
     let session = ref.id
+    let seenMeta = false
+    let sidechain = false
     let lastAssistant: Turn | undefined
     let n = 0
     for await (const line of readJsonl<Line>(ref.path)) {
       const p = line.payload ?? {}
       const ts = toMillis(line.timestamp)
       if (line.type === 'session_meta') {
+        if (seenMeta) continue
+        seenMeta = true
         if (typeof p.cwd === 'string') project = p.cwd
         if (typeof p.id === 'string') session = p.id
+        if (isSubagentSource(p.source)) sidechain = true
         continue
       }
       if (line.type !== 'response_item') continue
@@ -84,7 +135,7 @@ export class CodexReader implements Reader {
           role,
           text,
           tools: [],
-          sidechain: false,
+          sidechain,
         }
         turns.push(turn)
         if (role === 'assistant') lastAssistant = turn
@@ -104,7 +155,7 @@ export class CodexReader implements Reader {
             role: 'assistant',
             text: '',
             tools: [],
-            sidechain: false,
+            sidechain,
           }
           turns.push(lastAssistant)
         }

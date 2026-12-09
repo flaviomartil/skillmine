@@ -5,16 +5,56 @@ import { firstStringArg, parseJsonSafe } from '../util/jsonl.ts'
 
 type MessageData = { role?: string; path?: { cwd?: string }; time?: { created?: number } }
 type PartData = {
+  id?: string
+  callID?: string
   type?: string
   text?: string
   tool?: string
   name?: string
+  metadata?: { error?: boolean }
   state?: { status?: string; input?: unknown; time?: { start?: number; end?: number } }
 }
 type V2MessageData = {
   time?: { created?: number; completed?: number }
   text?: string
   content?: PartData[]
+}
+type V2PartRow = {
+  message_id: string
+  type: string
+  call_id: string | null
+  time_created: number
+  data: string
+}
+
+function toToolCall(part: PartData, fallbackTs: number, currentTs: number): { call: ToolCall; ts: number } {
+  let ts = currentTs
+  const at = part.state?.time?.end ?? part.state?.time?.start ?? fallbackTs
+  if (typeof at === 'number' && Number.isFinite(at) && at > ts) ts = at
+  return {
+    ts,
+    call: {
+      name: part.name ?? part.tool ?? 'tool',
+      arg: firstStringArg(part.state?.input),
+      failed: part.state?.status === 'error' || part.metadata?.error === true ? true : undefined,
+    },
+  }
+}
+
+function toolSignature(call: ToolCall): string {
+  return `${call.name}\0${call.arg}\0${Boolean(call.failed)}`
+}
+
+function bumpCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1)
+}
+
+function takeCount(map: Map<string, number>, key: string): boolean {
+  const n = map.get(key) ?? 0
+  if (n <= 0) return false
+  if (n === 1) map.delete(key)
+  else map.set(key, n - 1)
+  return true
 }
 
 function tableNames(db: Database): Set<string> {
@@ -75,7 +115,7 @@ export class OpenCodeReader implements Reader {
     if (!db) return []
     try {
       const tables = tableNames(db)
-      if (tables.has('session_message')) return this.readV2(db, ref)
+      if (tables.has('session_message')) return this.readV2(db, ref, tables.has('session_part'))
       return this.readLegacy(db, ref)
     } catch {
       return []
@@ -84,31 +124,69 @@ export class OpenCodeReader implements Reader {
     }
   }
 
-  private readV2(db: Database, ref: SessionRef): Turn[] {
+  private readV2(db: Database, ref: SessionRef, hasParts: boolean): Turn[] {
     const turns: Turn[] = []
     const rows = db
       .query<{ id: string; type: string; data: string }, [string]>(
         'select id, type, data from session_message where session_id = ? order by seq, time_created',
       )
       .all(ref.id)
+    const partsByMsg = new Map<string, V2PartRow[]>()
+    if (hasParts) {
+      const partRows = db
+        .query<V2PartRow, [string]>(
+          'select message_id, type, call_id, time_created, data from session_part where session_id = ? order by ordinal, time_created',
+        )
+        .all(ref.id)
+      for (const sp of partRows) {
+        let list = partsByMsg.get(sp.message_id)
+        if (!list) partsByMsg.set(sp.message_id, (list = []))
+        list.push(sp)
+      }
+    }
     for (const row of rows) {
       const role = row.type === 'user' ? 'user' : row.type === 'assistant' ? 'assistant' : undefined
       if (!role) continue
       const data = (parseJsonSafe(row.data) ?? {}) as V2MessageData
       const texts: string[] = []
       const tools: ToolCall[] = []
+      const inlineTexts = new Map<string, number>()
+      const inlineCallIds = new Set<string>()
+      const inlineToolCounts = new Map<string, number>()
       let ts = data.time?.created ?? 0
-      if (typeof data.text === 'string' && data.text.trim()) texts.push(data.text)
+      if (typeof data.text === 'string' && data.text.trim()) {
+        texts.push(data.text)
+        bumpCount(inlineTexts, data.text)
+      }
       for (const part of data.content ?? []) {
-        if (part.type === 'text' && part.text) texts.push(part.text)
-        else if (part.type === 'tool') {
-          const at = part.state?.time?.end ?? part.state?.time?.start
-          if (typeof at === 'number' && Number.isFinite(at) && at > ts) ts = at
-          tools.push({
-            name: part.name ?? part.tool ?? 'tool',
-            arg: firstStringArg(part.state?.input),
-            failed: part.state?.status === 'error' ? true : undefined,
-          })
+        if (part.type === 'text' && part.text) {
+          texts.push(part.text)
+          bumpCount(inlineTexts, part.text)
+        } else if (part.type === 'tool') {
+          const parsed = toToolCall(part, 0, ts)
+          ts = parsed.ts
+          tools.push(parsed.call)
+          const callId = part.callID ?? part.id
+          if (callId) inlineCallIds.add(callId)
+          bumpCount(inlineToolCounts, toolSignature(parsed.call))
+        }
+      }
+      for (const sp of partsByMsg.get(row.id) ?? []) {
+        const part = (parseJsonSafe(sp.data) ?? {}) as PartData
+        const kind = part.type ?? sp.type
+        if (kind === 'text' && part.text) {
+          if (!takeCount(inlineTexts, part.text)) {
+            texts.push(part.text)
+            if (typeof sp.time_created === 'number' && Number.isFinite(sp.time_created) && sp.time_created > ts) ts = sp.time_created
+          }
+        } else if (kind === 'tool') {
+          const parsed = toToolCall(part, sp.time_created, ts)
+          const callId = sp.call_id ?? part.callID ?? part.id
+          const sig = toolSignature(parsed.call)
+          if (callId && inlineCallIds.has(callId)) continue
+          if (takeCount(inlineToolCounts, sig)) continue
+          ts = parsed.ts
+          tools.push(parsed.call)
         }
       }
       const text = texts.join('\n').trim()
@@ -151,13 +229,9 @@ export class OpenCodeReader implements Reader {
         const part = (parseJsonSafe(p.data) ?? {}) as PartData
         if (part.type === 'text' && part.text) texts.push(part.text)
         else if (part.type === 'tool') {
-          const at = part.state?.time?.end ?? part.state?.time?.start
-          if (typeof at === 'number' && Number.isFinite(at) && at > ts) ts = at
-          tools.push({
-            name: part.name ?? part.tool ?? 'tool',
-            arg: firstStringArg(part.state?.input),
-            failed: part.state?.status === 'error' ? true : undefined,
-          })
+          const parsed = toToolCall(part, 0, ts)
+          ts = parsed.ts
+          tools.push(parsed.call)
         }
       }
       const text = texts.join('\n').trim()

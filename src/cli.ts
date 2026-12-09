@@ -429,10 +429,10 @@ async function gateCmd(argv: string[]): Promise<number> {
     planner: createPlanner(parsePlannerBackend(values.planner), values['planner-model']),
   })
   embed?.cache.close()
-  await logGate(store, client, values.session, res)
+  await logGate(store, client, res.session ?? values.session, res)
   if (values.json) console.log(JSON.stringify({ ...res, applied: res.applied.map((a) => ({ id: a.id, action: a.action, name: a.name, path: a.path })), rejected: res.rejected.map((r) => r.error) }, null, 2))
   else {
-    console.log(`gate ${client}:${values.session} -> ${res.status}${res.reason ? ` (${res.reason})` : ''}`)
+    console.log(`gate ${client}:${res.session ?? values.session} -> ${res.status}${res.reason ? ` (${res.reason})` : ''}`)
     for (const a of res.applied) console.log(`  ${a.action.padEnd(13)} ${a.name}  ${a.path}`)
   }
   return 0
@@ -634,15 +634,15 @@ async function doctor(): Promise<number> {
       rows.push([k, p, ok])
     }
   }
-  for (const [k, p, ok] of rows) console.log(`${ok ? 'ok     ' : 'missing'} ${k.padEnd(12)} ${p}`)
+  for (const [k, p, ok] of rows) console.log(`${ok ? 'ok     ' : 'missing'} ${k.padEnd(16)} ${p}`)
   const ollama = new OllamaEmbedder()
-  console.log(`${(await ollama.available()) ? 'ok     ' : 'missing'} ${'embeddings'.padEnd(12)} ollama ${ollama.model}`)
-  console.log(`${process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || process.env.SKILLMINE_CLASSIFIER_API_KEY ? 'ok     ' : 'missing'} ${'jev key'.padEnd(12)} TYPESAFE_API_KEY / JEV_API_KEY`)
+  console.log(`${(await ollama.available()) ? 'ok     ' : 'missing'} ${'embeddings'.padEnd(16)} ollama ${ollama.model}`)
+  console.log(`${process.env.TYPESAFE_API_KEY || process.env.JEV_API_KEY || process.env.SKILLMINE_CLASSIFIER_API_KEY ? 'ok     ' : 'missing'} ${'jev key'.padEnd(16)} TYPESAFE_API_KEY / JEV_API_KEY`)
   for (const bin of ['claude', 'codex', 'agy', 'kimi', 'opencode']) {
     const found = Bun.which(bin)
-    console.log(`${found ? 'ok     ' : 'missing'} ${('planner:' + bin).padEnd(12)} ${found ?? ''}`)
+    console.log(`${found ? 'ok     ' : 'missing'} ${('planner:' + bin).padEnd(16)} ${found ?? ''}`)
   }
-  console.log(`store        ${new Store().root}`)
+  console.log(`${'store'.padEnd(16)}         ${new Store().root}`)
   return rows.some(([, , ok]) => ok) ? 0 : 1
 }
 

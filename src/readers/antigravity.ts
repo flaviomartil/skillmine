@@ -76,88 +76,88 @@ function transcriptOutputFailed(output: string): boolean {
   return /"exit_code":\s*[1-9]|exit code:?\s*[1-9]|exited with code [1-9]|^\s*error\b|command failed|traceback/im.test(head)
 }
 
+async function fileMtime(path: string): Promise<number | undefined> {
+  try {
+    return (await stat(path)).mtimeMs
+  } catch {
+    return undefined
+  }
+}
+
 export class AntigravityReader implements Reader {
   readonly client = 'antigravity' as const
-  constructor(private root: string) {}
+  private roots: string[]
+  constructor(roots: string | string[]) {
+    this.roots = Array.isArray(roots) ? roots : [roots]
+  }
 
   async discover(opts: DiscoverOptions): Promise<SessionRef[]> {
-    const out: SessionRef[] = []
-    const seen = new Set<string>()
+    const byId = new Map<string, SessionRef>()
     const childIds = new Set<string>()
-    const summaries = join(this.root, 'conversation_summaries.db')
-    let hasSummaries = false
-    try {
-      await stat(summaries)
-      hasSummaries = true
-    } catch {
-      hasSummaries = false
+    const record = (ref: SessionRef) => {
+      const prev = byId.get(ref.id)
+      if (!prev || ref.mtime > prev.mtime) byId.set(ref.id, ref)
     }
-    if (hasSummaries) {
-      let db: Database | undefined
-      try {
-        db = new Database(summaries, { readonly: true })
-        const rows = db
-          .query<{ conversation_id: string; workspace_uris: string; last_modified_time: string; parent_conversation_id: string }, []>(
-            'select conversation_id, workspace_uris, last_modified_time, parent_conversation_id from conversation_summaries',
-          )
-          .all()
-        for (const r of rows) {
-          if (!isSafeId(r.conversation_id)) continue
-          if (r.parent_conversation_id) {
-            childIds.add(r.conversation_id)
-            continue
-          }
-          const mtime = toMillis(r.last_modified_time)
-          const dbPath = join(this.root, 'conversations', `${r.conversation_id}.db`)
-          let hasDb = false
-          try {
-            await stat(dbPath)
-            hasDb = true
-          } catch {
-            hasDb = false
-          }
-          if (hasDb) {
-            seen.add(r.conversation_id)
-            if (mtime >= opts.since) {
-              out.push({ client: 'antigravity', id: r.conversation_id, path: dbPath, project: workspaceFromUris(r.workspace_uris), mtime })
+
+    for (const root of this.roots) {
+      const seenInRoot = new Set<string>()
+      const summaries = join(root, 'conversation_summaries.db')
+      if ((await fileMtime(summaries)) !== undefined) {
+        let db: Database | undefined
+        try {
+          db = new Database(summaries, { readonly: true })
+          const rows = db
+            .query<{ conversation_id: string; workspace_uris: string; last_modified_time: string; parent_conversation_id: string }, []>(
+              'select conversation_id, workspace_uris, last_modified_time, parent_conversation_id from conversation_summaries',
+            )
+            .all()
+          for (const r of rows) {
+            if (!isSafeId(r.conversation_id)) continue
+            seenInRoot.add(r.conversation_id)
+            if (r.parent_conversation_id) {
+              childIds.add(r.conversation_id)
+              continue
             }
-            continue
-          }
-          const tPath = transcriptPath(this.root, r.conversation_id)
-          try {
-            const st = await stat(tPath)
-            seen.add(r.conversation_id)
-            const eff = mtime > 0 ? mtime : st.mtimeMs
+            const summaryMtime = toMillis(r.last_modified_time)
+            const dbPath = join(root, 'conversations', `${r.conversation_id}.db`)
+            const tPath = transcriptPath(root, r.conversation_id)
+            const [dbMtime, trMtime] = await Promise.all([fileMtime(dbPath), fileMtime(tPath)])
+            if (dbMtime === undefined && trMtime === undefined) continue
+            const eff = Math.max(summaryMtime > 0 ? summaryMtime : 0, dbMtime ?? 0, trMtime ?? 0)
             if (eff >= opts.since) {
-              out.push({ client: 'antigravity', id: r.conversation_id, path: tPath, project: workspaceFromUris(r.workspace_uris), mtime: eff })
+              record({
+                client: 'antigravity',
+                id: r.conversation_id,
+                path: dbMtime !== undefined ? dbPath : tPath,
+                project: workspaceFromUris(r.workspace_uris),
+                mtime: eff,
+              })
             }
-          } catch {}
+          }
+        } catch {
+        } finally {
+          db?.close()
         }
+      }
+
+      let brainDirs: string[] = []
+      try {
+        brainDirs = await readdir(join(root, 'brain'))
       } catch {
-      } finally {
-        db?.close()
+        brainDirs = []
+      }
+      for (const id of brainDirs) {
+        if (!isSafeId(id) || seenInRoot.has(id) || childIds.has(id)) continue
+        const tPath = transcriptPath(root, id)
+        const trMtime = await fileMtime(tPath)
+        if (trMtime === undefined || trMtime < opts.since) continue
+        seenInRoot.add(id)
+        record({ client: 'antigravity', id, path: tPath, project: '', mtime: trMtime })
       }
     }
 
-    let brainDirs: string[] = []
-    try {
-      brainDirs = await readdir(join(this.root, 'brain'))
-    } catch {
-      brainDirs = []
-    }
-    for (const id of brainDirs) {
-      if (!isSafeId(id) || seen.has(id) || childIds.has(id)) continue
-      const tPath = transcriptPath(this.root, id)
-      try {
-        const st = await stat(tPath)
-        if (st.mtimeMs < opts.since) continue
-        seen.add(id)
-        out.push({ client: 'antigravity', id, path: tPath, project: '', mtime: st.mtimeMs })
-      } catch {
-        continue
-      }
-    }
-    return out
+    for (const id of childIds) byId.delete(id)
+    return [...byId.values()]
   }
 
   async read(ref: SessionRef): Promise<Turn[]> {

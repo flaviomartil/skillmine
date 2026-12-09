@@ -6,6 +6,7 @@ import type { Turn, Reader, SessionRef } from '../src/types.ts'
 import type { Classifier, Verdict } from '../src/classify/types.ts'
 import type { Planner, PlanOutput } from '../src/plan/types.ts'
 import { gate, matchesSession, freshDigest, readGateState, cleanupGateState, DAY, GATE_LOG_KEEP } from '../src/gate.ts'
+import { createReaders, defaultPaths } from '../src/readers/index.ts'
 import { Store } from '../src/apply/store.ts'
 import { defaultLayout } from '../src/apply/paths.ts'
 
@@ -147,5 +148,80 @@ describe('gate', () => {
     expect(r.status).toBe('not-found')
     const state = await readGateState(join(store.root, 'gate', 'codex-nope.json'))
     expect(state.stops).toBe(1)
+  })
+
+  test('codex hook-session resolves latest matching project rollout instead of logging not-found', async () => {
+    const projA = join(home, 'proj')
+    const projB = join(home, 'other')
+    const codexReader: Reader = {
+      client: 'codex',
+      discover: async () => [
+        { client: 'codex', id: 'rollout-old', path: '/x/rollout-old.jsonl', project: projA, mtime: 100 },
+        { client: 'codex', id: 'rollout-new', path: '/x/rollout-new.jsonl', project: projA, mtime: 200 },
+        { client: 'codex', id: 'rollout-other', path: '/x/rollout-other.jsonl', project: projB, mtime: 300 },
+      ],
+      read: async () => turns,
+    }
+    const r = await gate({
+      client: 'codex',
+      session: 'hook-session',
+      project: projA,
+      readers: { codex: codexReader },
+      store,
+      layout: defaultLayout(home),
+      home,
+      every: 1,
+      cooldownMs: 1000,
+      classifier: classifier(0.9),
+      planner: planner([edit]),
+      now: 10_000,
+    })
+    expect(r.status).toBe('applied')
+    expect(r.session).toBe('rollout-new')
+    await expect(stat(join(store.root, 'gate', 'codex-hook-session.json'))).rejects.toThrow()
+    expect((await stat(join(store.root, 'gate', 'codex-rollout-new.json'))).isFile()).toBe(true)
+  })
+
+  test('codex hook-session skips cleanly when no matching project rollout exists', async () => {
+    const r = await gate({
+      client: 'codex',
+      session: 'hook-session',
+      project: join(home, 'missing-proj'),
+      readers: { codex: reader() },
+      store,
+      layout: defaultLayout(home),
+      home,
+      force: true,
+      now: 10_000,
+    })
+    expect(r.status).toBe('skipped')
+    await expect(stat(join(store.root, 'gate', 'codex-hook-session.json'))).rejects.toThrow()
+  })
+
+  test('antigravity gate discovers sessions in antigravity-acp and extra accounts cleanly', async () => {
+    const acpDir = join(home, '.gemini', 'antigravity-acp', 'brain', 'acp-sess-1', '.system_generated', 'logs')
+    await mkdir(acpDir, { recursive: true })
+    await writeFile(
+      join(acpDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ created_at: new Date(9000).toISOString(), role: 'user', content: long('how do redis locks expire? ') }),
+        JSON.stringify({ created_at: new Date(9500).toISOString(), role: 'assistant', content: long('the TTL is set with PX and renewed by a watchdog. ') }),
+      ].join('\n') + '\n',
+    )
+    const readers = createReaders(defaultPaths(home))
+    const r = await gate({
+      client: 'antigravity',
+      session: 'acp-sess-1',
+      project: join(home, 'proj'),
+      readers,
+      store,
+      layout: defaultLayout(home),
+      home,
+      every: 1,
+      classifier: classifier(0.1),
+      now: 10_000,
+    })
+    expect(r.status).toBe('rejected')
+    expect(r.freshTurns).toBe(2)
   })
 })

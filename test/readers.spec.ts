@@ -180,6 +180,60 @@ describe('codex reader', () => {
     expect(toolFailed('{"exit_code": 0}')).toBe(false)
     expect(toolFailed('Traceback (most recent call last)')).toBe(true)
   })
+  test('discovers extra codex account roots, keeps first session_meta on forked subagents, and skips subagents in discover', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'skillmine-cx-multi-'))
+    try {
+      const mainRoot = join(tmp, '.codex', 'sessions', '2026', '10', '07')
+      const extraRoot = join(tmp, '.local', 'share', 'ai-harness', 'accounts', 'codex', 'conta2', 'sessions', '2026', '10', '07')
+      await mkdir(mainRoot, { recursive: true })
+      await mkdir(extraRoot, { recursive: true })
+      const ts = RECENT.toISOString()
+
+      const topExtra = join(extraRoot, 'rollout-2026-10-07-cx-extra.jsonl')
+      await writeFile(
+        topExtra,
+        jsonl([
+          { timestamp: ts, type: 'session_meta', payload: { id: 'cx-extra', source: 'cli', cwd: '/home/u/extra' } },
+          { timestamp: ts, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect extra account rollout' }] } },
+        ]),
+      )
+
+      const subFile = join(extraRoot, 'rollout-2026-10-07-cx-sub.jsonl')
+      await writeFile(
+        subFile,
+        jsonl([
+          { timestamp: ts, type: 'session_meta', payload: { id: 'cx-sub', source: { subagent: { thread_spawn: { parent_thread_id: 'cx-parent', depth: 1 } } }, cwd: '/home/u/sub' } },
+          { timestamp: ts, type: 'session_meta', payload: { id: 'cx-parent', source: 'cli', cwd: '/home/u/parent' } },
+          { timestamp: ts, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Subagent task' }] } },
+        ]),
+      )
+
+      const dupOld = join(mainRoot, 'rollout-2026-10-07-cx-dup.jsonl')
+      const dupNew = join(extraRoot, 'rollout-2026-10-07-cx-dup.jsonl')
+      await writeFile(dupOld, jsonl([{ timestamp: ts, type: 'session_meta', payload: { id: 'cx-dup', source: 'cli', cwd: '/home/u/old' } }]))
+      await writeFile(dupNew, jsonl([{ timestamp: ts, type: 'session_meta', payload: { id: 'cx-dup', source: 'cli', cwd: '/home/u/new' } }]))
+      const olderTime = new Date(NOW - 30 * 60_000)
+      const newerTime = new Date(NOW - 5 * 60_000)
+      await utimes(dupOld, olderTime, olderTime)
+      await utimes(dupNew, newerTime, newerTime)
+
+      const resolved = defaultPaths(tmp)
+      expect(resolved.codexExtra).toEqual([join(tmp, '.local', 'share', 'ai-harness', 'accounts', 'codex', 'conta2', 'sessions')])
+      const reader = createReaders(resolved).codex
+      const refs = await reader.discover({ since: NOW - 86_400_000 })
+      expect(refs.map((r) => r.id).sort()).toEqual(['rollout-2026-10-07-cx-dup', 'rollout-2026-10-07-cx-extra'])
+      expect(refs.find((r) => r.id === 'rollout-2026-10-07-cx-extra')?.project).toBe('/home/u/extra')
+      expect(refs.find((r) => r.id === 'rollout-2026-10-07-cx-dup')?.path).toBe(dupNew)
+
+      const subTurns = await reader.read({ client: 'codex', id: 'cx-sub', path: subFile, project: '', mtime: NOW })
+      expect(subTurns).toHaveLength(1)
+      expect(subTurns[0]!.session).toBe('cx-sub')
+      expect(subTurns[0]!.project).toBe('/home/u/sub')
+      expect(subTurns[0]!.sidechain).toBe(true)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('kimi reader', () => {
@@ -289,6 +343,66 @@ describe('opencode reader', () => {
       await rm(tmp, { recursive: true, force: true })
     }
   })
+
+  test('reads session_part tool and text rows in v2 without duplicating inline content', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'skillmine-oc2-parts-'))
+    const dbPath = join(tmp, 'opencode.db')
+    try {
+      const db = new Database(dbPath)
+      db.run('create table session_v2 (id text primary key, parent_id text, directory text, time_created integer, time_updated integer)')
+      db.run('create table session_message (id text primary key, session_id text, type text, seq integer, time_created integer, data text)')
+      db.run('create table session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)')
+      db.run("insert into session_v2 values ('vp1', null, '/home/u/acp', ?, ?)", [NOW - 1000, NOW - 200])
+      db.run("insert into session_message values ('m-u', 'vp1', 'user', 1, ?, ?)", [NOW - 900, JSON.stringify({ time: { created: NOW - 900 }, text: 'Check logs' })])
+      db.run("insert into session_message values ('m-a1', 'vp1', 'assistant', 2, ?, ?)", [NOW - 800, JSON.stringify({ time: { created: NOW - 800 }, content: [] })])
+      db.run("insert into session_message values ('m-a2', 'vp1', 'assistant', 3, ?, ?)", [
+        NOW - 700,
+        JSON.stringify({
+          time: { created: NOW - 700 },
+          content: [
+            { type: 'tool', id: 'c-dup', name: 'bash', state: { status: 'completed', input: { command: 'ls' } } },
+            { type: 'text', text: 'Inline text' },
+          ],
+        }),
+      ])
+      db.run("insert into session_part values ('m-a1', 'vp1', 0, 'reasoning', null, ?, ?, ?)", [NOW - 790, NOW - 790, JSON.stringify({ type: 'reasoning', text: 'internal' })])
+      db.run("insert into session_part values ('m-a1', 'vp1', 1, 'tool', 'c-1', ?, ?, ?)", [
+        NOW - 780,
+        NOW - 770,
+        JSON.stringify({ type: 'tool', id: 'c-1', name: 'execute', state: { status: 'completed', input: { command: 'cat a.log' } }, metadata: { error: true } }),
+      ])
+      db.run("insert into session_part values ('m-a1', 'vp1', 2, 'text', null, ?, ?, ?)", [NOW - 760, NOW - 760, JSON.stringify({ type: 'text', text: 'Found failure in log.' })])
+      db.run("insert into session_part values ('m-a2', 'vp1', 0, 'tool', 'c-dup', ?, ?, ?)", [
+        NOW - 690,
+        NOW - 690,
+        JSON.stringify({ type: 'tool', id: 'c-dup', name: 'bash', state: { status: 'completed', input: { command: 'ls' } } }),
+      ])
+      db.run("insert into session_part values ('m-a2', 'vp1', 1, 'text', null, ?, ?, ?)", [NOW - 680, NOW - 680, JSON.stringify({ type: 'text', text: 'Inline text' })])
+      db.run("insert into session_part values ('m-a2', 'vp1', 2, 'tool', 'c-extra', ?, ?, ?)", [
+        NOW - 650,
+        NOW - 650,
+        JSON.stringify({ type: 'tool', id: 'c-extra', name: 'bash', state: { status: 'completed', input: { command: 'pwd' } } }),
+      ])
+      db.close()
+
+      const r = createReaders({ ...paths, opencode: dbPath }).opencode
+      const refs = await r.discover({ since: NOW - 86_400_000 })
+      expect(refs.map((x) => x.id)).toEqual(['vp1'])
+      const turns = await r.read(refs[0]!)
+      expect(turns).toHaveLength(3)
+      expect(turns[1]!.text).toBe('Found failure in log.')
+      expect(turns[1]!.tools).toEqual([{ name: 'execute', arg: 'cat a.log', failed: true }])
+      expect(turns[1]!.ts).toBe(NOW - 760)
+      expect(turns[2]!.text).toBe('Inline text')
+      expect(turns[2]!.tools).toEqual([
+        { name: 'bash', arg: 'ls', failed: undefined },
+        { name: 'bash', arg: 'pwd', failed: undefined },
+      ])
+      expect(turns[2]!.ts).toBe(NOW - 650)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('antigravity reader', () => {
@@ -328,6 +442,45 @@ describe('antigravity reader', () => {
       expect(turns[0]!.role).toBe('user')
       expect(turns[0]!.project).toBe('/work/payments')
       expect(turns[1]!.tools[0]).toEqual({ name: 'run_command', arg: 'cargo test', failed: true })
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+  test('discovers extra antigravity account roots + acp, dedupes, and handles frozen summary mtime', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'skillmine-agy-multi-'))
+    try {
+      const cliRoot = join(tmp, '.gemini', 'antigravity-cli')
+      const acpRoot = join(tmp, '.gemini', 'antigravity-acp')
+      const acctRoot = join(tmp, '.local', 'share', 'ai-harness', 'accounts', 'antigravity', 'conta2', '.gemini', 'antigravity-cli')
+      await mkdir(join(cliRoot, 'conversations'), { recursive: true })
+      await mkdir(join(acpRoot, 'brain', 'agy-acp-1', '.system_generated', 'logs'), { recursive: true })
+      await mkdir(join(acctRoot, 'brain', 'agy-frozen', '.system_generated', 'logs'), { recursive: true })
+      await mkdir(join(acctRoot, 'conversations'), { recursive: true })
+
+      const sdb = new Database(join(acctRoot, 'conversation_summaries.db'))
+      sdb.run('create table conversation_summaries (conversation_id text primary key, workspace_uris text, last_modified_time text, parent_conversation_id text)')
+      sdb.run("insert into conversation_summaries values ('agy-frozen', '[\"file:///home/u/frozen\"]', '0001-01-01 00:00:00+00:00', '')")
+      sdb.run("insert into conversation_summaries values ('agy-child', '[\"file:///home/u/frozen\"]', ?, 'agy-frozen')", [RECENT.toISOString()])
+      sdb.close()
+      await writeFile(join(acctRoot, 'brain', 'agy-frozen', '.system_generated', 'logs', 'transcript.jsonl'), jsonl([{ created_at: RECENT.toISOString(), role: 'user', content: 'Frozen summary test' }]))
+      await mkdir(join(acctRoot, 'brain', 'agy-child', '.system_generated', 'logs'), { recursive: true })
+      await writeFile(join(acctRoot, 'brain', 'agy-child', '.system_generated', 'logs', 'transcript.jsonl'), jsonl([{ created_at: RECENT.toISOString(), role: 'user', content: 'Child session' }]))
+
+      const dupOld = join(cliRoot, 'brain', 'agy-acp-1', '.system_generated', 'logs')
+      await mkdir(dupOld, { recursive: true })
+      await writeFile(join(dupOld, 'transcript.jsonl'), jsonl([{ created_at: RECENT.toISOString(), role: 'user', content: 'Older copy' }]))
+      await writeFile(join(acpRoot, 'brain', 'agy-acp-1', '.system_generated', 'logs', 'transcript.jsonl'), jsonl([{ created_at: RECENT.toISOString(), role: 'user', content: 'ACP copy' }]))
+      const oldDate = new Date(NOW - 30 * 60_000)
+      const newDate = new Date(NOW - 10_000)
+      await utimes(join(dupOld, 'transcript.jsonl'), oldDate, oldDate)
+      await utimes(join(acpRoot, 'brain', 'agy-acp-1', '.system_generated', 'logs', 'transcript.jsonl'), newDate, newDate)
+
+      const resolved = defaultPaths(tmp)
+      expect(resolved.antigravityExtra).toEqual([acpRoot, acctRoot])
+      const refs = await createReaders(resolved).antigravity.discover({ since: NOW - 86_400_000 })
+      expect(refs.map((r) => r.id).sort()).toEqual(['agy-acp-1', 'agy-frozen'])
+      expect(refs.find((r) => r.id === 'agy-frozen')?.project).toBe('/home/u/frozen')
+      expect(refs.find((r) => r.id === 'agy-acp-1')?.path).toContain('antigravity-acp')
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
